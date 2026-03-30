@@ -1,0 +1,565 @@
+#!/usr/bin/env python3
+"""
+discdiag - Disk Health Diagnostic Tool
+Requires: smartmontools, python3
+"""
+
+import curses
+import subprocess
+import json
+import sys
+import os
+import time
+import shutil
+
+VERSION = "1.0.7"
+
+SMART_ATTRS = {
+    # Removed: 3 (Spin Up Time) - packed raw, unreliable
+    # Removed: 9  (Power On Hours)  - shown in Health Summary
+    # Removed: 12 (Power Cycle Count) - shown in Health Summary
+    # Removed: 190/194 (Temperature) - shown in Health Summary
+    # Removed: 196 (Reallocation Events) - duplicate of 5
+    1:   ("Raw Read Error Rate",     "raw"),
+    5:   ("Reallocated Sectors",     "raw"),
+    10:  ("Spin Retry Count",        "raw"),
+    177: ("Wear Leveling Count",     "raw"),
+    187: ("Reported Uncorrectable",  "raw"),
+    192: ("Power-Off Retract Count", "raw"),
+    193: ("Load/Unload Cycles",      "raw"),
+    197: ("Current Pending Sectors", "raw"),
+    198: ("Offline Uncorrectable",   "raw"),
+    199: ("UDMA CRC Error Count",    "raw"),
+    231: ("SSD Life Left (%)",       "raw"),
+    232: ("Endurance Remaining (%)", "raw"),
+    241: ("Total LBAs Written",      "raw"),
+}
+
+CRITICAL_ATTRS = {5, 187, 196, 197, 198}
+
+C_NORMAL   = 1
+C_HEADER   = 2
+C_SELECTED = 3
+C_PASSED   = 4
+C_FAILED   = 5
+C_WARNING  = 6
+C_DIM      = 7
+C_TITLE    = 8
+C_BOX      = 9
+
+
+def check_root():
+    if os.geteuid() != 0:
+        print("discdiag requires root privileges.")
+        print("Run with: sudo discdiag")
+        sys.exit(1)
+
+
+def check_deps():
+    missing = []
+    for cmd in ["smartctl", "lsblk"]:
+        if shutil.which(cmd) is None:
+            missing.append(cmd)
+    if missing:
+        print(f"Missing required tools: {', '.join(missing)}")
+        if "smartctl" in missing:
+            print("Install with: sudo apt install smartmontools")
+        sys.exit(1)
+
+
+def get_disks():
+    try:
+        result = subprocess.run(
+            ["lsblk", "-d", "-o", "NAME,SIZE,MODEL,ROTA,TRAN,TYPE", "--json"],
+            capture_output=True, text=True, timeout=5
+        )
+        data = json.loads(result.stdout)
+    except Exception:
+        return []
+
+    disks = []
+    for dev in data.get("blockdevices", []):
+        name  = dev.get("name", "")
+        dtype = dev.get("type", "")
+        tran  = (dev.get("tran") or "").lower()
+        if dtype not in ("disk",):
+            continue
+        if name.startswith("loop") or name.startswith("sr") or name.startswith("ram"):
+            continue
+        model  = (dev.get("model") or "").strip() or "Unknown Model"
+        size   = (dev.get("size")  or "?").strip()
+        rota   = dev.get("rota", "1")
+        is_ssd = str(rota) == "0"
+        kind   = "NVMe" if tran == "nvme" else ("SSD" if is_ssd else "HDD")
+        disks.append({
+            "dev":   f"/dev/{name}",
+            "name":  name,
+            "model": model,
+            "size":  size,
+            "kind":  kind,
+            "tran":  tran.upper() if tran else "SATA",
+        })
+    return disks
+
+
+def parse_smart(data):
+    out = {}
+    smart_status    = data.get("smart_status", {})
+    out["passed"]   = smart_status.get("passed", None)
+    di              = data.get("device", {})
+    out["device_type"] = di.get("type", "ata")
+    out["model"]    = data.get("model_name", "Unknown")
+    out["firmware"] = data.get("firmware_version", "N/A")
+    out["serial"]   = data.get("serial_number", "N/A")
+    out["capacity"] = ""
+    cap = data.get("user_capacity", {})
+    if cap:
+        gb = cap.get("bytes", 0) / 1e9
+        out["capacity"] = f"{gb/1000:.1f} TB" if gb >= 1000 else f"{gb:.0f} GB"
+    temp = data.get("temperature", {})
+    out["temperature"]    = temp.get("current", None)
+    pot = data.get("power_on_time", {})
+    out["power_on_hours"] = pot.get("hours", None)
+    out["power_cycles"]   = data.get("power_cycle_count", None)
+    out["rotation_rate"]  = data.get("rotation_rate", None)
+    attrs_raw = data.get("ata_smart_attributes", {}).get("table", [])
+    attrs = {}
+    for attr in attrs_raw:
+        aid   = attr.get("id", 0)
+        raw   = attr.get("raw", {}).get("value", 0)
+        val   = attr.get("value", 0)
+        worst = attr.get("worst", 0)
+        thresh= attr.get("thresh", 0)
+        failed= attr.get("when_failed", "")
+        attrs[aid] = {"name": attr.get("name", f"attr_{aid}"),
+                      "raw": raw, "value": val, "worst": worst,
+                      "thresh": thresh, "failed": failed}
+    out["attrs"] = attrs
+    nvme = data.get("nvme_smart_health_information_log", {})
+    if nvme:
+        out["nvme_critical_warning"] = nvme.get("critical_warning", 0)
+        out["nvme_temperature"]      = nvme.get("temperature", None)
+        out["nvme_avail_spare"]      = nvme.get("available_spare", None)
+        out["nvme_spare_thresh"]     = nvme.get("available_spare_threshold", None)
+        out["nvme_percent_used"]     = nvme.get("percentage_used", None)
+        out["nvme_data_written_gb"]  = nvme.get("data_units_written", 0) * 512000 / 1e9
+        out["nvme_unsafe_shutdowns"] = nvme.get("unsafe_shutdowns", None)
+        out["nvme_error_log_count"]  = nvme.get("media_errors", None)
+        if out["temperature"] is None and out["nvme_temperature"]:
+            out["temperature"] = out["nvme_temperature"]
+        if out["power_on_hours"] is None:
+            out["power_on_hours"] = nvme.get("power_on_hours", None)
+        if out["power_cycles"] is None:
+            out["power_cycles"] = nvme.get("power_cycles", None)
+    st    = data.get("ata_smart_self_test_log", {}).get("standard", {})
+    tests = st.get("table", [])
+    out["last_test"] = None
+    if tests:
+        last = tests[0]
+        out["last_test"] = {
+            "type":   last.get("type", {}).get("string", "Unknown"),
+            "status": last.get("status", {}).get("string", "Unknown"),
+            "hours":  last.get("lifetime_hours", 0),
+        }
+    return out
+
+
+def health_score(info):
+    if info.get("passed") is False:
+        return "FAILED", True
+    if info.get("passed") is True:
+        attrs = info.get("attrs", {})
+        for aid in CRITICAL_ATTRS:
+            if aid in attrs and attrs[aid]["raw"] > 0:
+                return "WARNING", False
+        if info.get("nvme_critical_warning", 0):
+            return "WARNING", False
+        return "PASSED", False
+    return "UNKNOWN", False
+
+
+# ─── TUI ─────────────────────────────────────────────────────────────────────
+
+def init_colors():
+    curses.start_color()
+    curses.use_default_colors()
+    curses.init_pair(C_NORMAL,   curses.COLOR_WHITE,  -1)
+    curses.init_pair(C_HEADER,   curses.COLOR_CYAN,   -1)
+    curses.init_pair(C_SELECTED, curses.COLOR_BLACK,  curses.COLOR_CYAN)
+    curses.init_pair(C_PASSED,   curses.COLOR_GREEN,  -1)
+    curses.init_pair(C_FAILED,   curses.COLOR_RED,    -1)
+    curses.init_pair(C_WARNING,  curses.COLOR_YELLOW, -1)
+    curses.init_pair(C_DIM,      8,                   -1)
+    curses.init_pair(C_TITLE,    curses.COLOR_CYAN,   -1)
+    curses.init_pair(C_BOX,      curses.COLOR_WHITE,  -1)
+
+
+def safe_addstr(win, y, x, text, attr=0):
+    h, w = win.getmaxyx()
+    if y < 0 or y >= h or x < 0 or x >= w:
+        return
+    max_len = w - x - 1
+    if max_len <= 0:
+        return
+    try:
+        win.addstr(y, x, text[:max_len], attr)
+    except curses.error:
+        pass
+
+
+def draw_box_on(win, y, x, h, w, title=""):
+    """Draw a box directly onto a window (no subwindows)."""
+    a = curses.color_pair(C_BOX)
+    safe_addstr(win, y,     x,     "┌", a)
+    safe_addstr(win, y,     x+w-1, "┐", a)
+    safe_addstr(win, y+h-1, x,     "└", a)
+    safe_addstr(win, y+h-1, x+w-1, "┘", a)
+    for i in range(1, w-1):
+        safe_addstr(win, y,     x+i, "─", a)
+        safe_addstr(win, y+h-1, x+i, "─", a)
+    for i in range(1, h-1):
+        safe_addstr(win, y+i, x,     "│", a)
+        safe_addstr(win, y+i, x+w-1, "│", a)
+    if title:
+        t  = f" {title} "
+        tx = max(x+2, x + (w - len(t)) // 2)
+        safe_addstr(win, y, tx, t, curses.color_pair(C_HEADER) | curses.A_BOLD)
+
+
+def draw_ascii_logo(win, y, x):
+    logo = [
+        " ____  _          ____  _             ",
+        "|  _ \\(_)___  ___|  _ \\(_) __ _  __ _",
+        "| | | | / __|/ __| | | | |/ _` |/ _` |",
+        "| |_| | \\__ \\ (__| |_| | | (_| | (_| |",
+        "|____/|_|___/\\___|____/|_|\\__,_|\\__, |",
+        "                                |___/ ",
+    ]
+    for i, line in enumerate(logo):
+        safe_addstr(win, y+i, x, line, curses.color_pair(C_HEADER) | curses.A_BOLD)
+
+
+def disk_select_screen(stdscr, disks):
+    curses.curs_set(0)
+    init_colors()
+    selected = 0
+
+    while True:
+        stdscr.erase()
+        h, w = stdscr.getmaxyx()
+
+        logo_x = max(0, (w - 40) // 2)
+        draw_ascii_logo(stdscr, 1, logo_x)
+
+        ver = f"v{VERSION}  |  Disk Health Diagnostic"
+        safe_addstr(stdscr, 7, max(0, (w - len(ver)) // 2),
+                    ver, curses.color_pair(C_DIM))
+
+        box_w = min(72, w - 4)
+        box_x = max(0, (w - box_w) // 2)
+        box_h = len(disks) + 4
+        box_y = 9
+
+        if box_y + box_h < h - 2:
+            draw_box_on(stdscr, box_y, box_x, box_h, box_w, "SELECT DISK")
+
+            hdr = f"{'#':<3} {'Device':<10} {'Model':<28} {'Size':>6}  {'Type':<6}"
+            safe_addstr(stdscr, box_y+1, box_x+3, hdr,
+                        curses.color_pair(C_DIM) | curses.A_BOLD)
+
+            for i, disk in enumerate(disks):
+                attr = (curses.color_pair(C_SELECTED) | curses.A_BOLD
+                        if i == selected else curses.color_pair(C_NORMAL))
+                marker = ">" if i == selected else " "
+                line = (f"{marker} {i+1:<2} {disk['name']:<10} "
+                        f"{disk['model'][:27]:<28} {disk['size']:>6}  {disk['kind']:<6}")
+                safe_addstr(stdscr, box_y+2+i, box_x+2,
+                            line.ljust(box_w - 4), attr)
+
+        hint = "↑↓ Navigate   ENTER Select   Q Quit"
+        safe_addstr(stdscr, h-2, max(0, (w - len(hint)) // 2),
+                    hint, curses.color_pair(C_DIM))
+
+        stdscr.refresh()
+
+        key = stdscr.getch()
+        if key in (curses.KEY_UP, ord('k')):
+            selected = (selected - 1) % len(disks)
+        elif key in (curses.KEY_DOWN, ord('j')):
+            selected = (selected + 1) % len(disks)
+        elif key in (curses.KEY_ENTER, 10, 13):
+            return disks[selected]
+        elif key in (ord('q'), ord('Q'), 27):
+            return None
+
+
+def spinner_screen(stdscr, disk):
+    curses.curs_set(0)
+    frames = ["⠋","⠙","⠹","⠸","⠼","⠴","⠦","⠧","⠇","⠏"]
+    frame  = 0
+    proc   = subprocess.Popen(
+        ["smartctl", "-a", "--json=c", disk["dev"]],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE
+    )
+    steps = [
+        "Reading SMART attributes...",
+        "Checking reallocated sectors...",
+        "Analysing error logs...",
+        "Evaluating drive health...",
+        "Compiling results...",
+    ]
+    step_idx   = 0
+    step_timer = 0
+    while proc.poll() is None:
+        stdscr.erase()
+        h, w = stdscr.getmaxyx()
+        msg = f"Scanning  {disk['dev']}  ({disk['model']})"
+        safe_addstr(stdscr, h//2-3, max(0, (w-len(msg))//2),
+                    msg, curses.color_pair(C_HEADER) | curses.A_BOLD)
+        spin = f"{frames[frame % len(frames)]}  {steps[min(step_idx, len(steps)-1)]}"
+        safe_addstr(stdscr, h//2, max(0, (w-len(spin))//2),
+                    spin, curses.color_pair(C_DIM))
+        stdscr.refresh()
+        time.sleep(0.08)
+        frame      += 1
+        step_timer += 1
+        if step_timer % 12 == 0:
+            step_idx = min(step_idx+1, len(steps)-1)
+    stdout, _ = proc.communicate()
+    try:
+        return json.loads(stdout.decode())
+    except Exception:
+        return {}
+
+
+def results_screen(stdscr, disk, info):
+    curses.curs_set(0)
+    score, is_critical = health_score(info)
+
+    rows = []
+
+    if score == "PASSED":
+        status_color = C_PASSED;  status_icon = "✔  PASSED"
+    elif score == "WARNING":
+        status_color = C_WARNING; status_icon = "⚠  WARNING"
+    elif score == "FAILED":
+        status_color = C_FAILED;  status_icon = "✘  FAILED"
+    else:
+        status_color = C_DIM;     status_icon = "?  UNKNOWN"
+
+    def row(label, value, color=C_NORMAL, bold=False):
+        rows.append((label, str(value) if value is not None else "N/A", color, bold))
+    def sep():
+        rows.append(None)
+
+    rows.append(("DEVICE INFO", "", C_HEADER, True))
+    row("Device",    disk["dev"])
+    row("Model",     info.get("model", disk["model"]))
+    row("Serial",    info.get("serial", "N/A"))
+    row("Firmware",  info.get("firmware", "N/A"))
+    row("Capacity",  info.get("capacity") or disk["size"])
+    # Disk usage — find largest mounted partition via lsblk
+    try:
+        def fmt_bytes(b):
+            if b >= 1e12: return f"{b/1e12:.1f} TB"
+            if b >= 1e9:  return f"{b/1e9:.1f} GB"
+            return f"{b/1e6:.0f} MB"
+
+        lb = subprocess.run(
+            ["lsblk", "-b", "-o", "NAME,SIZE,MOUNTPOINT", "-J", disk["dev"]],
+            capture_output=True, text=True, timeout=5
+        )
+        lbd = json.loads(lb.stdout)
+
+        # Collect all (size, mountpoint) pairs from partitions
+        candidates = []
+        def collect(devs):
+            for d in devs:
+                mp   = (d.get("mountpoint") or "").strip()
+                size = int(d.get("size") or 0)
+                if mp and mp != "[SWAP]":
+                    candidates.append((size, mp))
+                collect(d.get("children") or [])
+        collect(lbd.get("blockdevices", []))
+
+        if candidates:
+            # Pick the largest mounted partition
+            _, mountpoint = max(candidates)
+            df_r = subprocess.run(
+                ["df", "-B1", "--output=size,avail,pcent", mountpoint],
+                capture_output=True, text=True, timeout=5
+            )
+            data_lines = [l for l in df_r.stdout.strip().splitlines()
+                          if l.strip() and not l.startswith("1B") and not l[0].isalpha()]
+            if data_lines:
+                parts   = data_lines[-1].split()
+                total_b = int(parts[0])
+                avail_b = int(parts[1])
+                used_b  = total_b - avail_b
+                pct     = parts[2]
+                row("Space Used",      f"{fmt_bytes(used_b)}  ({pct})")
+                row("Space Available", fmt_bytes(avail_b))
+    except Exception:
+        pass
+    row("Interface", disk.get("tran", "SATA"))
+    row("Type",      disk["kind"])
+
+    sep()
+    rows.append(("HEALTH SUMMARY", "", C_HEADER, True))
+    rows.append(("STATUS", status_icon, status_color, True))
+
+    temp = info.get("temperature")
+    if temp is not None:
+        tc = C_FAILED if temp >= 60 else (C_WARNING if temp >= 45 else C_PASSED)
+        row("Temperature", f"{temp}°C", tc)
+
+    poh = info.get("power_on_hours")
+    if poh is not None:
+        row("Power-On Hours", f"{poh:,} h  ({poh/8760:.1f} years)")
+
+    pc = info.get("power_cycles")
+    if pc is not None:
+        row("Power Cycles", f"{pc:,}")
+
+    attrs = info.get("attrs", {})
+    if attrs:
+        sep()
+        rows.append(("SMART ATTRIBUTES", "", C_HEADER, True))
+        for aid, meta in sorted(SMART_ATTRS.items()):
+            if aid not in attrs:
+                continue
+            label, _ = meta
+            raw    = attrs[aid]["raw"]
+            val    = attrs[aid]["value"]
+            mode   = meta[1]
+            figure = val if mode == "val" else raw
+            color  = C_NORMAL
+            if aid in CRITICAL_ATTRS:
+                color = C_FAILED if figure > 0 else C_PASSED
+            row(label, f"{figure:,}", color)
+
+    nvme_avail = info.get("nvme_avail_spare")
+    if nvme_avail is not None:
+        sep()
+        rows.append(("NVME HEALTH", "", C_HEADER, True))
+        thresh = info.get("nvme_spare_thresh", 0)
+        color  = C_FAILED if nvme_avail <= thresh else C_PASSED
+        row("Available Spare",    f"{nvme_avail}%", color)
+        row("Percentage Used",    f"{info.get('nvme_percent_used', 0)}%")
+        dw = info.get("nvme_data_written_gb", 0)
+        row("Total Data Written", f"{dw/1000:.1f} TB" if dw >= 1000 else f"{dw:.1f} GB")
+        row("Unsafe Shutdowns",   f"{info.get('nvme_unsafe_shutdowns', 0):,}")
+        err = info.get("nvme_error_log_count", 0)
+        row("Media Errors", f"{err:,}", C_FAILED if err > 0 else C_PASSED)
+
+    lt = info.get("last_test")
+    if lt:
+        sep()
+        rows.append(("LAST SELF-TEST", "", C_HEADER, True))
+        tc = C_PASSED if "Completed without error" in lt["status"] else C_WARNING
+        row("Type",   lt["type"])
+        row("Result", lt["status"], tc)
+        row("Hours",  f"{lt['hours']:,} h")
+
+    scroll     = 0
+    total_rows = len(rows)
+
+    while True:
+        stdscr.erase()
+        h, w = stdscr.getmaxyx()
+
+        box_w = min(76, w - 4)
+        box_x = max(0, (w - box_w) // 2)
+        box_h = h - 4
+        box_y = 2
+
+        title   = f" DRIVE REPORT  —  {disk['dev']} "
+        inner_h = box_h - 2
+        inner_w = box_w - 4
+        label_w = 26
+        val_w   = inner_w - label_w - 2
+
+        draw_box_on(stdscr, box_y, box_x, box_h, box_w, title)
+
+        visible = rows[scroll: scroll + inner_h]
+        for ri, r in enumerate(visible):
+            ry = box_y + 1 + ri
+            if r is None:
+                safe_addstr(stdscr, ry, box_x+2, "─" * inner_w,
+                            curses.color_pair(C_DIM))
+                continue
+            label, value, color, bold = r
+            attr = curses.color_pair(color)
+            if bold:
+                attr |= curses.A_BOLD
+            if value == "":
+                safe_addstr(stdscr, ry, box_x+2, label, attr)
+            else:
+                safe_addstr(stdscr, ry, box_x+2,
+                            f"{label:<{label_w}}", curses.color_pair(C_DIM))
+                safe_addstr(stdscr, ry, box_x+2+label_w, value[:val_w], attr)
+
+        if total_rows > inner_h:
+            pct = int(scroll / max(1, total_rows - inner_h) * 100)
+            ind = f" {scroll+1}-{min(scroll+inner_h, total_rows)}/{total_rows} ({pct}%) "
+            safe_addstr(stdscr, box_y+box_h-1,
+                        box_x+box_w-len(ind)-2, ind,
+                        curses.color_pair(C_DIM))
+
+        hint = "↑↓ / PgUp/PgDn Scroll   B Back   Q Quit"
+        safe_addstr(stdscr, h-1, max(0, (w-len(hint))//2),
+                    hint, curses.color_pair(C_DIM))
+
+        stdscr.refresh()
+
+        key = stdscr.getch()
+        if key in (curses.KEY_UP, ord('k')):
+            scroll = max(0, scroll-1)
+        elif key in (curses.KEY_DOWN, ord('j')):
+            scroll = min(max(0, total_rows-inner_h), scroll+1)
+        elif key == curses.KEY_PPAGE:
+            scroll = max(0, scroll-(h-6))
+        elif key == curses.KEY_NPAGE:
+            scroll = min(max(0, total_rows-inner_h), scroll+(h-6))
+        elif key in (ord('b'), ord('B')):
+            return "back"
+        elif key in (ord('q'), ord('Q'), 27):
+            return "quit"
+
+
+def main(stdscr):
+    curses.curs_set(0)
+    init_colors()
+    disks = get_disks()
+    if not disks:
+        stdscr.addstr(1, 2, "No physical disks found.", curses.A_BOLD)
+        stdscr.addstr(2, 2, "Make sure you're running as root.")
+        stdscr.getch()
+        return
+    while True:
+        chosen = disk_select_screen(stdscr, disks)
+        if chosen is None:
+            break
+        raw_data = spinner_screen(stdscr, chosen)
+        if not raw_data:
+            stdscr.addstr(2, 2, "Failed to read SMART data.")
+            stdscr.getch()
+            break
+        info   = parse_smart(raw_data)
+        result = results_screen(stdscr, chosen, info)
+        if result == "quit":
+            break
+
+
+def entry():
+    check_root()
+    check_deps()
+    try:
+        curses.wrapper(main)
+    except KeyboardInterrupt:
+        pass
+    print("\nGoodbye.")
+
+
+if __name__ == "__main__":
+    entry()

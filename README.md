@@ -23,36 +23,36 @@ discdiag is a terminal UI for checking hard drive and SSD health using SMART dat
           v1.0.7  |  Disk Health Diagnostic
 
 ┌──────────────────── SELECT DISK ─────────────────────┐
-│ #   Device     Model                        Size  Type │
-│ > 1 sda        WDC WD120EMFZ-11A6JA0       12.0T HDD  │
-│   2 sdb        Samsung SSD 870 EVO         1.0T  SSD  │
-└───────────────────────────────────────────────────────┘
+│ #   Device     Model                       Size  Type│
+│ > 1 sda        WDC WD120EMFZ-11A6JA0       12.0T HDD │
+│   2 sdb        Samsung SSD 870 EVO         1.0T  SSD │
+└──────────────────────────────────────────────────────┘
          ↑↓ Navigate   ENTER Select   Q Quit
 ```
 
 ```
 ┌──────────────────── DRIVE REPORT — /dev/sda ──────────────────────┐
-│ DEVICE INFO                                                        │
-│ Device                    /dev/sda                                 │
-│ Model                     WDC WD120EMFZ-11A6JA0                    │
-│ Serial                    XXXXXXXXXX                               │
-│ Capacity                  12.0 TB                                  │
-│ Space Used                8.7 TB  (72%)                            │
-│ Space Available           3.2 TB                                   │
-│ Interface                 SATA                                     │
-│ Type                      HDD                                      │
-│ ────────────────────────────────────────────────────────────────── │
-│ HEALTH SUMMARY                                                     │
-│ STATUS                    ✔  PASSED                                │
-│ Temperature               27°C                                     │
-│ Power-On Hours            6,793 h  (0.8 years)                     │
-│ Power Cycles              81                                       │
-│ ────────────────────────────────────────────────────────────────── │
-│ SMART ATTRIBUTES                                                   │
-│ Reallocated Sectors       0                                        │
-│ Current Pending Sectors   0                                        │
-│ Offline Uncorrectable     0                                        │
-└────────────────────────────────────────────────────────────────────┘
+│ DEVICE INFO                                                       │
+│ Device                    /dev/sda                                │
+│ Model                     WDC WD120EMFZ-11A6JA0                   │
+│ Serial                    XXXXXXXXXX                              │
+│ Capacity                  12.0 TB                                 │
+│ Space Used                8.7 TB  (72%)                           │
+│ Space Available           3.2 TB                                  │
+│ Interface                 SATA                                    │
+│ Type                      HDD                                     │
+│ ───────────────────────────────────────────────────────────────── │
+│ HEALTH SUMMARY                                                    │
+│ STATUS                    ✔  PASSED                              │
+│ Temperature               27°C                                    │
+│ Power-On Hours            6,793 h  (0.8 years)                    │
+│ Power Cycles              81                                      │
+│ ───────────────────────────────────────────────────────────────── │
+│ SMART ATTRIBUTES                                                  │
+│ Reallocated Sectors       0                                       │
+│ Current Pending Sectors   0                                       │
+│ Offline Uncorrectable     0                                       │
+└───────────────────────────────────────────────────────────────────┘
 ```
 
 ---

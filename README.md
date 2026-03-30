@@ -77,7 +77,7 @@ discdiag is a terminal UI for checking hard drive and SSD health using SMART dat
 ### Quick install (recommended)
 
 ```bash
-curl -fsSL https://armanispiryan.com/apt/install.sh | sudo bash
+curl -fsSL https://armanispiryan.com/apt/install-discdiag.sh | sudo bash
 ```
 
 This adds the apt repository and installs discdiag. After that, updates come through `sudo apt upgrade`.
@@ -85,7 +85,7 @@ This adds the apt repository and installs discdiag. After that, updates come thr
 ### Manual apt setup
 
 ```bash
-echo "deb [trusted=yes] https://armanispiryan.com/apt ./" | sudo tee /etc/apt/sources.list.d/discdiag.list
+echo "deb [trusted=yes] https://armanispiryan.com/apt ./" | sudo tee /etc/apt/sources.list.d/armanispiryan.list
 sudo apt update
 sudo apt install discdiag
 ```

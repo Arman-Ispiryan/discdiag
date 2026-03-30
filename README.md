@@ -1,4 +1,4 @@
-# 🖥️ discdiag
+# 🖥️ Discdiag
 
 > Interactive disk health diagnostic tool for Linux
 
